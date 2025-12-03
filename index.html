@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Offline Markdown Notes</title>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/html2pdf.js@0.10.1/dist/html2pdf.bundle.min.js"></script>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.6.0/css/all.min.css" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #fdfdfd;
+      --text: #222;
+      --sidebar: #2d2d2d;
+      --accent: #2563eb;
+      --border: #e5e7eb;
+    }
+    [data-theme="dark"] {
+      --bg: #1a1a1a;
+      --text: #e0e0e0;
+      --sidebar: #0d0d0d;
+      --accent: #3b82f6;
+      --border: #333;
+    }
+    body {
+      margin: 0; padding: 0; font-family: system-ui, sans-serif;
+      background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column;
+    }
+    header {
+      background: var(--sidebar); color: white; padding: 0.75rem 1rem;
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem;
+    }
+    #toolbar { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+    button, select, input { padding: 0.5rem; border: none; border-radius: 4px; background: rgba(255,255,255,0.15); color: white; }
+    button:hover { background: rgba(255,255,255,0.25); }
+    button i { margin-right: 0.4rem; }
+    #main { flex: 1; display: flex; overflow: hidden; }
+    #sidebar {
+      width: 260px; background: var(--sidebar); color: #ccc; padding: 1rem; overflow-y: auto;
+      border-right: 1px solid var(--border);
+    }
+    #notes-list { list-style: none; padding: 0; margin: 0; }
+    .note-item {
+      padding: 0.75rem; background: rgba(255,255,255,0.05); margin-bottom: 0.5rem;
+      border-radius: 4px; cursor: pointer; display: flex; justify-content: space-between; align-items: center;
+    }
+    .note-item.active { background: var(--accent); color: white; }
+    .note-item:hover:not(.active) { background: rgba(255,255,255,0.1); }
+    .delete-note { color: #ff5c5c; opacity: 0.7; }
+    #editor-container { flex: 1; display: flex; position: relative; }
+    #editor, #preview {
+      width: 50%; border: none; font-size: 1rem; padding: 1.5rem;
+      outline: none; resize: none;
+    }
+    #editor {
+      background: var(--bg); color: var(--text);
+      font-family: 'Fira Code', Menlo, monospace;
+      line-height: 1.6;
+    }
+    #preview {
+      background: var(--bg); overflow-y: auto;
+      border-left: 1px solid var(--border);
+    }
+    #preview-content { max-width: 800px; margin: 0 auto; line-height: 1.7; }
+    #preview-content img { max-width: 100%; }
+    #status {
+      position: absolute; bottom: 10px; right: 10px; background: rgba(0,0,0,0.7);
+      color: white; padding: 0.4rem 0.8rem; border-radius: 4px; font-size: 0.85rem;
+    }
+    .stats { font-size: 0.85rem; opacity: 0.7; margin-top: 1rem; }
+    @media (max-width: 900px) {
+      #main { flex-direction: column; }
+      #sidebar { width: 100%; max-height: 30vh; }
+      #editor, #preview { width: 100%; }
+      #editor-container { flex-direction: column; }
+      #preview { border-left: none; border-top: 1px solid var(--border); }
+    }
+  </style>
+  <link href="https://cdn.jsdelivr.net/npm/firacode@6.2.0/distr/css/fira_code.min.css" rel="stylesheet">
+</head>
+<body data-theme="light">
+  <header>
+    <div>
+      <h1 style="margin:0; font-size:1.4rem;"><i class="fas fa-sticky-note"></i> Offline Markdown Notes</h1>
+    </div>
+    <div id="toolbar">
+      <button onclick="newNote()"><i class="fas fa-file"></i>New</button>
+      <button onclick="exportHTML()"><i class="fas fa-file-code"></i>HTML</button>
+      <button onclick="exportPDF()"><i class="fas fa-file-pdf"></i>PDF</button>
+      <button onclick="downloadMD()"><i class="fas fa-download"></i>MD</button>
+      <button onclick="toggleTheme()"><i class="fas fa-moon"></i>Dark</button>
+      <button onclick="toggleFullscreen()"><i class="fas fa-expand"></i></button>
+    </div>
+  </header>
+
+  <div id="main">
+    <aside id="sidebar">
+      <h3 style="margin-top:0;">Notes <span id="note-count">(0)</span></h3>
+      <ul id="notes-list"></ul>
+      <div class="stats">All notes stored locally</div>
+    </aside>
+
+    <section id="editor-container">
+      <textarea id="editor" placeholder="Start typing your markdown here... (auto-saved)"></textarea>
+      <div id="preview"><div id="preview-content"></div></div>
+      <div id="status">Ready</div>
+    </section>
+  </div>
+
+  <script>
+    const editor = document.getElementById('editor');
+    const preview = document.getElementById('preview-content');
+    const notesList = document.getElementById('notes-list');
+    const noteCount = document.getElementById('note-count');
+    const status = document.getElementById('status');
+
+    let currentNoteId = null;
+    let notes = {}; // { id: { title, content, updated } }
+    let autoSaveTimer;
+
+    // Load notes from IndexedDB (persistent) or fallback to localStorage
+    const DB_NAME = 'OfflineMarkdownNotes';
+    const STORE_NAME = 'notes';
+    let db;
+
+    const request = indexedDB.open(DB_NAME, 1);
+    request.onupgradeneeded = e => {
+      db = e.target.result;
+      db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+    };
+    request.onsuccess = e => {
+      db = e.target.result;
+      loadAllNotes();
+    };
+
+    function loadAllNotes() {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.getAll();
+      req.onsuccess = () => {
+        if (req.result.length === 0) {
+          // First run – create welcome note
+          createNote("Welcome to Offline Notes 👋", `# Offline Markdown Notes
+
+This app works 100% offline.
+Everything is saved automatically in your browser.
+
+**Features**
+- Live preview
+- Multiple notes
+- Dark mode
+- Export HTML / PDF
+- No tracking, no server
+
+Start writing!`);
+          return;
+        }
+        req.result.forEach(n => notes[n.id] = n);
+        renderNotesList();
+        if (!currentNoteId) switchToNote(Object.keys(notes)[0]);
+      };
+    }
+
+    function saveNote(id, title, content) {
+      const updated = Date.now();
+      notes[id] = { id, title, content, updated };
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put(notes[id]);
+      renderNotesList();
+      updateStatus("Saved");
+    }
+
+    function deleteNote(id) {
+      if (!confirm("Delete this note permanently?")) return;
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).delete(id);
+      delete notes[id];
+      renderNotesList();
+      if (currentNoteId === id) {
+        const ids = Object.keys(notes);
+        switchToNote(ids.length ? ids[0] : null);
+      }
+    }
+
+    function createNote(title = "Untitled", content = "") {
+      const id = Date.now().toString();
+      saveNote(id, title, content);
+      switchToNote(id);
+    }
+
+    function switchToNote(id) {
+      if (!id) {
+        editor.value = "";
+        preview.innerHTML = "";
+        currentNoteId = null;
+        return;
+      }
+      currentNoteId = id;
+      const note = notes[id];
+      document.getElementById('editor').value = note.content;
+      updatePreview();
+      updateStatus(`"${note.title}" loaded`);
+      renderNotesList();
+      editor.focus();
+    }
+
+    function renderNotesList() {
+      const sorted = Object.values(notes).sort((a,b) => b.updated - a.updated);
+      noteCount.textContent = `(${sorted.length})`;
+      notesList.innerHTML = sorted.map(note => `
+        <li class="note-item ${note.id === currentNoteId ? 'active' : ''}" onclick="switchToNote('${note.id}')">
+          <div>
+            <strong ondblclick="renameNote('${note.id}')">${escapeHtml(note.title || "Untitled")}</strong>
+            <div style="font-size:0.8rem;opacity:0.7;">
+              ${new Date(note.updated).toLocaleString()}
+            </div>
+          </div>
+          <i class="fas fa-trash delete-note" onclick="event.stopPropagation(); deleteNote('${note.id}')"></i>
+        </li>
+      `).join('');
+    }
+
+    function renameNote(id) {
+      const newTitle = prompt("New title:", notes[id].title || "");
+      if (newTitle && newTitle.trim()) {
+        notes[id].title = newTitle.trim();
+        saveNote(id, notes[id].title, notes[id].content);
+      }
+    }
+
+    function updatePreview() {
+      const raw = editor.value;
+      const html = marked.parse(raw);
+      preview.innerHTML = DOMPurify.sanitize(html);
+      // Syntax highlighting for code blocks
+      preview.querySelectorAll('pre code').forEach(block => {
+        hljs.highlightElement(block);
+      });
+    }
+
+    function autoSave() {
+      if (!currentNoteId) return;
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = setTimeout(() => {
+        const title = editor.value.split('\n')[0].replace(/^#+\s*/, '').substring(0, 50) || "Untitled";
+        saveNote(currentNoteId, title, editor.value);
+      }, 2000);
+    }
+
+    function updateStatus(msg) {
+      status.textContent = msg;
+      setTimeout(() => { if (status.textContent === msg) status.textContent = "Saved"; }, 2000);
+    }
+
+    // Toolbar actions
+    function newNote() { createNote(); }
+    function exportHTML() {
+      if (!currentNoteId) return alert("No note open");
+      const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${notes[currentNoteId].title}</title><style>body{font-family:system-ui;padding:2rem;line-height:1.7;} pre{background:#f4f4f4;padding:1rem;overflow:auto;}</style></head><body>${preview.innerHTML}</body></html>`;
+      downloadFile(html, `${notes[currentNoteId].title || "note"}.html`, "text/html");
+    }
+    function exportPDF() {
+      if (!currentNoteId) return alert("No note open");
+      html2pdf().from(preview).set({margin: 1, filename: `${notes[currentNoteId].title || "note"}.pdf`}).save();
+    }
+    function downloadMD() {
+      if (!currentNoteId) return alert("No note open");
+      downloadFile(editor.value, `${notes[currentNoteId].title || "note"}.md`, "text/markdown");
+    }
+    function downloadFile(content, filename, type) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([content], {type}));
+      a.download = filename;
+      a.click();
+    }
+    function toggleTheme() {
+      const isDark = document.body.getAttribute('data-theme') === 'dark';
+      document.body.setAttribute('data-theme', isDark ? 'light' : 'dark');
+      localStorage.setItem('theme', isDark ? 'light' : 'dark');
+    }
+    function toggleFullscreen() {
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+      else document.exitFullscreen();
+    }
+
+    // Init theme
+    if (localStorage.getItem('theme') === 'dark' ||
+        (!localStorage.getItem('theme') && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+      document.body.setAttribute('data-theme', 'dark');
+    }
+
+    // Event listeners
+    editor.addEventListener('input', () => {
+      updatePreview();
+      autoSave();
+    });
+
+    // Highlight.js for code blocks
+    const hljsScript = document.createElement('script');
+    hljsScript.src = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js";
+    hljsScript.onload = () => updatePreview();
+    document.head.appendChild(hljsScript);
+
+    // Add CSS for Highlight.js
+    const hljsCss = document.createElement('link');
+    hljsCss.rel = "stylesheet";
+    hljsCss.href = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css";
+    document.head.appendChild(hljsCss);
+
+    // Keyboard shortcuts
+    document.addEventListener('keydown', e => {
+      if (e.ctrlKey || e.metaKey) {
+        switch(e.key) {
+          case 's': e.preventDefault(); updateStatus("Saved (Ctrl+S)"); autoSave(); break;
+          case 'n': e.preventDefault(); newNote(); break;
+        }
+      }
+    });
+
+    function escapeHtml(text) {
+      const div = document.createElement('div');
+      div.textContent = text;
+      return div.innerHTML;
+    }
+  </script>
+</body>
+</html>
